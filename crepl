@@ -1,0 +1,265 @@
+#!/bin/bash
+
+base=''
+cols=$(tput cols)
+keys=''
+vals=''
+
+get_data() {
+  req=$(cat "$file")
+
+  if echo "$req" | tail -n 1 | rg -q -- ".* -d '\{.*\}'$"; then
+    data=$(echo "$req" | rg -o -- ".* -d '\{.*\}'$" | sd -- '.* -d ' '' | sd "^'|'$" '' | sd "'\\\''" "'")
+    keys=$(echo "$data" | jq -r '
+      paths as $p | try getpath($p) as $v
+      | select($v == null or ($v | type == "string" or type == "number" or type == "boolean"))
+      | ($p[-1] // "null")
+      | if . == null or . == "" then "null" else (tostring) end')
+    vals=$(echo "$data" | jq -r '
+      paths as $p | try getpath($p) as $v 
+      | select($v == null or ($v 
+      | type == "string" or type == "number" or type == "boolean")) 
+      | if $v == null then "null" else $v 
+      | tostring end' | sd '^$' 'null' | head -n -1)
+    dec_keys="$keys"
+    dec_vals="$vals"
+  elif echo "$req" | rg -q -- '-X POST'; then
+    data=$(echo "$req" | rg -o "\-d '.*" | sd '.*-d .' '' | sd '.$' '')
+    keys=$(echo "$data" | sd '&' '\n' | sd '=.*' '')
+    vals=$(echo "$data" | sd '&' '\n' | sd '.*=' '' | sd '^$' 'null' | head -n -1)
+    dec_keys=$(echo "$keys" | dec -u)
+    dec_vals=$(echo "$vals" | dec -u)
+  else
+    data=$(echo "$req" | head -n 1 | sd '.*\?' '' | sd "'.*" "")
+    keys=$(echo "$data" | sd '&' '\n' | sd '=.*' '')
+    vals=$(echo "$data" | sd '&' '\n' | sd '.*=' '' | sd '^$' 'null' | head -n -1)
+    dec_keys=$(echo "$keys" | dec -u)
+    dec_vals=$(echo "$vals" | dec -u)
+  fi
+
+  fields=$(echo "$vals" | wc -l)
+
+  show_keys=$(trunc $cols <<< "$dec_keys")
+  show_vals=$(trunc $cols <<< "$dec_vals")
+}
+
+modreq() {
+  req=$(cat "$file")
+  key="$var"
+  val="$1"
+
+  if [[ -n "$2" ]]; then
+    tgt="$2"
+  else
+    tgt=1
+  fi
+
+  # JSON
+  if echo "$req" | tail -n 1 | rg -q -- ".* -d '\{.*\}'$"; then
+    data=$(echo "$req" | rg -o -- ".* -d '\{.*\}'$" | sd -- '.* -d ' '' | sd "^'|'$" '' | sd "'\\\''" "'")
+    val=$(echo "$prefix$val$suffix" | sd '"' '\"')
+
+    if [[ "$val" == '' ]]; then
+      flag="--arg"
+    elif [[ "$val" == 'null' ]]; then
+      flag="--argjson"
+    elif jq -e . <<<"$val" >/dev/null 2>&1; then
+      flag="--argjson"
+    else
+      flag="--arg"
+    fi
+
+    edit=$(echo "$data" | jq -c --arg key "$key" --argjson tgt "$tgt" "$flag" val "$val" '([paths(scalars) | select(.[-1] == $key)]) as $paths | setpath($paths[$tgt - 1]; $val)' | sd "'" "'\\\\\\\''" | sd '\"' '\\"')
+
+    if [[ -n "$edit" ]]; then
+      echo "$req" | sd -- ' -d .*' " -d '$edit'" > "$file"
+    fi
+
+  # Fuzz
+  elif [[ "$fuzz" -eq 1 ]]; then
+    val=$(echo "$prefix$val$suffix" | enc -u)
+    cat "$orig" | sd 'FUZZ' "$val" > "$file"
+
+  # Form
+  else
+    val=$(echo "$prefix$val$suffix" | enc -u)
+    echo "$req" | sd "$key=[^&']+" "$key=$val" > "$file"
+  fi
+}
+
+replace() {
+  full="$1"
+  line="$2"
+  new="$3"
+
+  if [[ "$line" -gt 1 ]]; then
+    echo "$full" | head -n $((line - 1))
+    echo "$new"
+    echo "$full" | sed 1,"$line"d
+  else
+    echo "$new"
+    echo "$full" | sed 1d
+  fi
+}
+
+show() {
+  get_data
+  chart=$(glue -s '  -  ' "$show_keys" "$show_vals" | sd '^' '[ ] ' | head -n -1)
+
+  l=$(echo "$chart" | line "$sel")
+  l2=$(echo "$l" | sd '^\[.\]' '[X]')
+  chart=$(replace "$chart" "$sel" "$l2")
+
+  l3=$(echo "$chart" | line "$c")
+  l4=$(echo "$l3" | bold)
+  chart=$(replace "$chart" "$c" "$l4")
+
+  echo "$chart"
+}
+
+fuzz=0
+
+while getopts 'j:p:r:s:v:h' opt; do
+  case ${opt} in
+    j) jfltr="$OPTARG" ;;
+    p) prefix="$OPTARG" ;;
+    r) rfltr="$OPTARG" ;;
+    s) suffix="$OPTARG" ;;
+    v) var="$OPTARG" ;;
+    h) echo "   $usage"; echo; exit 1 ;;
+  esac
+done 2>/dev/null
+
+shift $((OPTIND - 1))
+
+if [[ -f "$1" ]]; then
+  if ! rg -q 'curl -s' "$1"; then
+    sd 'curl ' 'curl -s ' "$1"
+  fi
+
+  if rg -q -- '--data-raw' "$1"; then
+    sd -- '--data-raw [$]?' '-d ' "$1"
+  fi
+
+  if [[ "$fuzz" -eq 1 ]]; then
+    orig="$1"
+    file=$(mktemp)
+    cp "$orig" "$file"
+  else
+    file="$1"
+  fi
+else
+  echo "   $usage"; echo; exit 1
+fi
+
+if [[ -n "$jfltr" ]]; then
+  jfltr="jq -r $jfltr"
+else
+  jfltr='cat'
+fi
+
+if [[ -n "$rfltr" ]]; then
+  rfltr="rg $rfltr"
+else
+  rfltr='cat'
+fi
+
+clear
+get_data
+mode=1
+json=1
+c=1
+m=$(echo "$keys" | wc -l)
+sel=$(echo "$keys" | rg -n "$var" | rg -o '^[0-9]+')
+
+tput civis
+while true; do
+  if [[ "$mode" -eq 2 ]]; then
+    clear
+    show
+
+    if read -r input < "$base/to_repl"; then
+      if [[ "$input" == 'j' ]]; then
+        ((++c))
+        c=$(max 1 "$c")
+        c=$(min "$m" "$c")
+      elif [[ "$input" == 'k' ]]; then
+        ((--c))
+        c=$(max 1 "$c")
+        c=$(min "$m" "$c")
+      elif [[ "$input" == 'i' ]]; then
+        old="$var"
+        var=$(echo "$keys" | line "$c")
+        val=$(echo "$vals" | line "$c")
+        if [[ "$val" == 'null' ]]; then
+          echo > "$base/to_keys"
+        else
+          if [[ $json -eq 0 ]]; then
+            echo "$val" | dec -u > "$base/to_keys"
+          else
+            echo "$val" | sd "'\\\''" "'" > "$base/to_keys"
+          fi
+        fi
+        read -r input < "$base/to_repl"
+        modreq "$input"
+        var="$old"
+      elif [[ "$input" == ':mode 1' ]]; then
+        mode=1
+        tput rmcup
+      elif [[ "$input" == '' ]]; then
+        sel="$c"
+        var=$(echo "$keys" | line "$c")
+      fi
+    fi
+  else
+    if read -r input < "$base/to_repl"; then
+      if [[ "$input" == 'exit' ]]; then
+        tput cnorm
+        rm "$base/to_keys" "$base/to_repl"
+        break
+      elif [[ "$input" == 'clear' ]]; then
+        if [[ "$scroll" -eq 1 ]]; then
+          tmux select-pane -U
+          tmux send-keys -X cancel
+          tmux select-pane -U
+          scroll=0
+        fi
+        clear
+      elif [[ "$input" == ':mode 2' ]]; then
+        if [[ "$scroll" -eq 1 ]]; then
+          tmux select-pane -U
+          tmux send-keys -X cancel
+          tmux select-pane -U
+          scroll=0
+        fi
+        mode=2
+        tput smcup
+      elif [[ "$input" == ':pgup' ]]; then
+        tmux select-pane -U
+        if [[ "$scroll" -eq 0 ]]; then
+          scroll=1
+          tmux copy-mode
+        fi
+        tmux send-keys -X page-up
+        tmux select-pane -U
+      elif [[ "$input" == ':pgdn' ]]; then
+        if [[ "$scroll" -eq 1 ]]; then
+          tmux select-pane -U
+          tmux send-keys -X page-down
+          tmux select-pane -U
+        fi
+      else
+        if [[ "$scroll" -eq 1 ]]; then
+          tmux select-pane -U
+          tmux send-keys -X cancel
+          tmux select-pane -U
+          scroll=0
+        fi
+        echo ">> $input"
+        modreq "$input"
+        cat "$file" | sh | $jfltr | $rfltr
+        echo
+      fi
+    fi
+  fi
+done

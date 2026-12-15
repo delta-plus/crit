@@ -1,0 +1,200 @@
+#!/bin/bash
+
+base=''
+mode=1
+cmd_hist=0
+cmd_hist_max=0
+req_hist=0
+req_hist_max=0
+req_file=''
+new_req=1
+pstn=0
+current=''
+temp=''
+
+vinput() {
+  local temp
+  temp=$(mktemp)
+  echo "$1" > "$temp"
+
+  vim "$temp" < /dev/tty > /dev/tty
+
+  local contents
+  contents=$(<"$temp")
+  rm -f "$temp"
+
+  echo "$contents"
+}
+
+curloc() {
+  local row
+  local col
+
+  printf '\e[6n' > /dev/tty
+  IFS= read -rsd R reply < /dev/tty
+  reply=${reply#*$'\e['}
+
+  row=$((${reply%%;*} - 1))
+  col=$((${reply#*;} - 1))
+
+  echo "$row $col"
+}
+
+clear
+export HISTCONTROL=ignoredups
+row=$(curloc | cut -d ' ' -f 1)
+
+while true; do
+# ┌───────────┐
+# │ EDIT MODE │
+# └───────────┘
+  if [[ "$mode" == "2" ]]; then
+    echo ':mode 2' > "$base/to_repl"
+
+    while true; do
+      tput civis
+      clear
+      echo -n ">> "
+      tput cnorm
+      IFS= read -rsn1 input
+
+      # To REPL mode
+      if [[ "$input" == $'\t' || "$input" == 'q' ]]; then
+        echo ':mode 1' > "$base/to_repl"
+        mode=1
+        break
+
+      # Edit
+      elif [[ "$input" == 'i' ]]; then
+        echo 'i' > "$base/to_repl"
+        read -r current < "$base/to_keys"
+        clear
+        read -e -p ">> " -i "$current" edit
+        echo "$edit" > "$base/to_repl"
+
+      # Edit with vim
+      elif [[ "$input" == 'v' ]]; then
+        echo 'i' > "$base/to_repl"
+        read -r current < "$base/to_keys"
+        tmux resize-pane -Z
+        edit="$(vinput $current)"
+        tmux resize-pane -Z
+        echo "$edit" > "$base/to_repl"
+
+      else
+        echo "$input" > "$base/to_repl"
+      fi
+    done
+  fi
+
+# ┌───────────┐
+# │ REPL MODE │
+# └───────────┘
+  while true; do
+    tput civis
+    clear
+    echo -n ">> $temp"
+    tput cup "$row" $((pstn + 3))
+    tput cnorm
+  
+    IFS= read -rsn1 input
+  
+    # To Editor Mode
+    if [[ "$input" == $'\t' ]]; then
+      pstn=0
+      mode=2
+      temp=''
+      break
+  
+    # Backspace
+    elif [[ "$input" == $'\x7f' ]]; then
+      if [[ "$pstn" -gt 0 ]]; then
+        two="${temp:pstn}"
+        ((--pstn))
+        one="${temp:0:pstn}"
+        temp="$one$two"
+      fi
+  
+    # Arrows
+    elif [[ "$input" == $'\e' ]]; then
+      IFS= read -rsn2 rest
+      input+="$rest"
+
+      # Up
+      if [[ "$input" == $'\e[A' ]]; then
+        if [[ "$cmd_hist" -lt "$cmd_hist_max" ]]; then
+          ((++cmd_hist))
+          temp=$(history | tac | sed -n "$cmd_hist"p | sd '^[ ]+[0-9]+[ ]+' '') # | awk '{ match($0, $2); print substr($0, RSTART) }')
+          pstn=$(echo -n "$temp" | wc -c)
+        fi
+
+      # Down
+      elif [[ "$input" == $'\e[B' ]]; then
+        if [[ "$cmd_hist" -gt 1 ]]; then
+          ((--cmd_hist))
+          temp=$(history | tac | sed -n "$cmd_hist"p | sd '^[ ]+[0-9]+[ ]+' '') # | awk '{ match($0, $2); print substr($0, RSTART) }')
+          pstn=$(echo -n "$temp" | wc -c)
+        else
+          temp=''
+          pstn=0
+          cmd_hist=0
+        fi
+  
+      # Right
+      elif [[ "$input" == $'\e[C' ]]; then
+        if [[ "$pstn" -lt $(echo -n "$temp" | wc -c) ]]; then
+          ((++pstn))
+        fi
+
+      # Left
+      elif [[ "$input" == $'\e[D' ]]; then
+        if [[ "$pstn" -gt 0 ]]; then
+          ((--pstn))
+        fi
+      else
+        IFS= read -rsn1 rest
+        input+="$rest"
+  
+        # Page Up
+        if [[ "$input" == $'\e[5~' ]]; then
+          echo ':pgup' > "$base/to_repl"
+          temp=''
+          pstn=0
+        fi
+      
+        # Page Down
+        if [[ "$input" == $'\e[6~' ]]; then
+          echo ':pgdn' > "$base/to_repl"
+          temp=''
+          pstn=0
+        fi
+      fi
+    else
+      if  [[ "$input" == '' ]]; then
+        history -s "$temp"
+        ((++cmd_hist_max))
+        input="$temp"
+        temp=''
+        cmd_hist=0
+        pstn=0
+        break
+  
+      elif [[ "$input" =~ [[:print:]] ]]; then
+        two="${temp:pstn}"
+        one="${temp:0:pstn}"
+        temp="$one$input$two"
+        ((++pstn))
+      fi
+    fi
+  done
+
+  if [[ "$mode" -eq 1 ]]; then
+    echo "$input" > "$base/to_repl"
+  fi
+
+  if [[ "$input" == 'exit' ]]; then
+    break
+  fi
+done
+
+tmux send-keys 'exit' C-m

@@ -1,0 +1,47 @@
+#!/bin/bash
+
+read -r -d '' usage << EOF
+   __________  __________
+  / ____/ __ \\/  _/_  __/
+ / /   / /_/ // /  / /   
+/ /___/ _, _// /  / /    
+\____/_/ |_/___/ /_/     
+
+Curl REPL Interface Tool
+
+Usage: crit (options) [request]
+
+Options:
+-j [filter] - jq filter
+-p [string] - prefix
+-r [regex]  - rg filter
+-s [string] - suffix
+-v [string] - target variable
+EOF
+
+while getopts 'j:p:r:s:v:h' opt; do
+  case ${opt} in
+    j) jfltr="$OPTARG" ;;
+    p) prefix="$OPTARG" ;;
+    r) rfltr="$OPTARG" ;;
+    s) suffix="$OPTARG" ;;
+    v) var="$OPTARG" ;;
+    h) echo "   $usage"; echo; exit 1 ;;
+  esac
+done 2>/dev/null
+
+shift $((OPTIND - 1))
+
+if [[ -z "$1" ]]; then
+  echo "   $usage"; echo; exit 1
+fi
+
+base=''
+
+[[ -p "$base/to_repl" ]] || mkfifo "$base/to_repl"
+[[ -p "$base/to_keys" ]] || mkfifo "$base/to_keys"
+
+tmux split-window -v -t s1
+tmux resize-pane -y 5
+tmux send-keys -t s1:1.0 "$base/crepl -j '$jfltr' -p '$prefix' -r '$rfltr' -s '$suffix' -v '$var' $1" C-m
+tmux send-keys -t s1:1.1 "$base/ckeys" C-m
